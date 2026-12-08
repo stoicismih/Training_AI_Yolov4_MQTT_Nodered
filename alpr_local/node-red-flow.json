@@ -1,0 +1,371 @@
+[
+  {
+    "id": "alpr_tab",
+    "type": "tab",
+    "label": "ALPR self-host",
+    "disabled": false,
+    "info": "Dùng server tự host thay api.platerecognizer.com.\nServer phải chạy trước: bấm đúp 1-BAM-DUP-TOI-WINDOWS.bat\nKiểm tra: mở http://127.0.0.1:8000/health trên trình duyệt."
+  },
+  {
+    "id": "cm1",
+    "type": "comment",
+    "z": "alpr_tab",
+    "name": "① Đặt debug node NGAY TRƯỚC http request để xem msg.payload là gì",
+    "info": "Nếu debug hiện string[37] / object: dùng thêm change node bên dưới.\nNếu hiện Buffer[...]: gửi thẳng được.",
+    "x": 140,
+    "y": 60,
+    "wires": []
+  },
+  {
+    "id": "inj1",
+    "type": "inject",
+    "z": "alpr_tab",
+    "name": "Test",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "payload": "",
+    "payloadType": "date",
+    "x": 120,
+    "y": 140,
+    "wires": [
+      [
+        "fin1"
+      ]
+    ]
+  },
+  {
+    "id": "fin1",
+    "type": "file in",
+    "z": "alpr_tab",
+    "name": "sample1.jpg",
+    "filename": "sample1.jpg",
+    "filenameType": "str",
+    "contents": "",
+    "sendError": false,
+    "x": 290,
+    "y": 140,
+    "wires": [
+      [
+        "dbg0"
+      ]
+    ]
+  },
+  {
+    "id": "dbg0",
+    "type": "debug",
+    "z": "alpr_tab",
+    "name": "payload trước khi gửi",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": true,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 480,
+    "y": 140,
+    "wires": [
+      [
+        "hr1"
+      ]
+    ]
+  },
+  {
+    "id": "hr1",
+    "type": "http request",
+    "z": "alpr_tab",
+    "name": "ALPR self-host",
+    "method": "POST",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "http://127.0.0.1:8000/v1/plate-reader-auto",
+    "tls": "",
+    "persist": false,
+    "proxy": "",
+    "insecureHTTPParser": false,
+    "authType": "",
+    "senderr": false,
+    "headers": [],
+    "x": 680,
+    "y": 140,
+    "wires": [
+      [
+        "fn1",
+        "dbg2"
+      ]
+    ]
+  },
+  {
+    "id": "fn1",
+    "type": "function",
+    "z": "alpr_tab",
+    "name": "Lấy biển số",
+    "func": "const r = msg.payload || {};\nif (!r.found || !r.results || !r.results.length) {\n    msg.payload = { found: false, plate: null, province: null };\n    return msg;\n}\nconst p = r.results[0];\nmsg.payload = {\n    found: true,\n    plate: p.plate_display,\n    province: p.region ? p.region.province : null,\n    score: p.score,\n    background: p.meta ? p.meta.background : null,\n    raw: r\n};\nreturn msg;",
+    "outputs": 1,
+    "timeout": "",
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 320,
+    "y": 240,
+    "wires": [
+      [
+        "dbg1",
+        "sw1"
+      ]
+    ]
+  },
+  {
+    "id": "dbg1",
+    "type": "debug",
+    "z": "alpr_tab",
+    "name": "Kết quả",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": true,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "payload.plate",
+    "statusType": "auto",
+    "x": 490,
+    "y": 240,
+    "wires": []
+  },
+  {
+    "id": "dbg2",
+    "type": "debug",
+    "z": "alpr_tab",
+    "name": "trả về thô (khi lỗi)",
+    "active": false,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 300,
+    "y": 320,
+    "wires": []
+  },
+  {
+    "id": "cm2",
+    "type": "comment",
+    "z": "alpr_tab",
+    "name": "② Nếu debug ở ① hiện object/string thay vì Buffer — thêm 2 node này",
+    "info": "",
+    "x": 180,
+    "y": 400,
+    "wires": []
+  },
+  {
+    "id": "chg1",
+    "type": "change",
+    "z": "alpr_tab",
+    "name": "lấy ảnh từ field con",
+    "rules": [
+      {
+        "t": "set",
+        "p": "payload",
+        "pt": "msg",
+        "to": "payload.image",
+        "tot": "msg"
+      },
+      {
+        "t": "set",
+        "p": "payload",
+        "pt": "msg",
+        "to": "payload.payload",
+        "tot": "msg"
+      }
+    ],
+    "action": "",
+    "property": "",
+    "from": "",
+    "to": "",
+    "reg": false,
+    "x": 200,
+    "y": 470,
+    "wires": [
+      [
+        "chg2"
+      ]
+    ]
+  },
+  {
+    "id": "chg2",
+    "type": "change",
+    "z": "alpr_tab",
+    "name": "base64 -> Buffer",
+    "rules": [
+      {
+        "t": "set",
+        "p": "payload",
+        "pt": "msg",
+        "to": "payload",
+        "tot": "bin"
+      }
+    ],
+    "action": "",
+    "property": "",
+    "from": "",
+    "to": "",
+    "reg": false,
+    "x": 420,
+    "y": 470,
+    "wires": [
+      [
+        "hr2",
+        "dbg3"
+      ]
+    ]
+  },
+  {
+    "id": "dbg3",
+    "type": "debug",
+    "z": "alpr_tab",
+    "name": "đã thành Buffer?",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": true,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 640,
+    "y": 520,
+    "wires": []
+  },
+  {
+    "id": "hr2",
+    "type": "http request",
+    "z": "alpr_tab",
+    "name": "ALPR self-host (auto)",
+    "method": "POST",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "http://127.0.0.1:8000/v1/plate-reader-auto",
+    "tls": "",
+    "persist": false,
+    "proxy": "",
+    "insecureHTTPParser": false,
+    "authType": "",
+    "senderr": false,
+    "headers": [],
+    "x": 660,
+    "y": 470,
+    "wires": [
+      [
+        "fn1"
+      ]
+    ]
+  },
+  {
+    "id": "cm3",
+    "type": "comment",
+    "z": "alpr_tab",
+    "name": "③ Rẽ nhánh: found = true/false",
+    "info": "",
+    "x": 180,
+    "y": 600,
+    "wires": []
+  },
+  {
+    "id": "sw1",
+    "type": "switch",
+    "z": "alpr_tab",
+    "name": "found?",
+    "property": "payload.found",
+    "propertyType": "msg",
+    "rules": [
+      {
+        "t": "true"
+      },
+      {
+        "t": "false"
+      }
+    ],
+    "checkall": "true",
+    "repair": false,
+    "outputs": 2,
+    "x": 200,
+    "y": 660,
+    "wires": [
+      [
+        "fn2"
+      ],
+      [
+        "fn3"
+      ]
+    ]
+  },
+  {
+    "id": "fn2",
+    "type": "function",
+    "z": "alpr_tab",
+    "name": "✅ Xe hợp lệ: mở barie / ghi log",
+    "func": "node.warn('XE: ' + msg.payload.plate + ' (' + (msg.payload.province||'?') + ')');\n// TODO: đổi thành gọi API mở barie, ghi DB, publish MQTT...\nreturn msg;",
+    "outputs": 1,
+    "timeout": "",
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 470,
+    "y": 640,
+    "wires": [
+      [
+        "dbg4"
+      ]
+    ]
+  },
+  {
+    "id": "fn3",
+    "type": "function",
+    "z": "alpr_tab",
+    "name": "❌ Không thấy biển",
+    "func": "node.warn('Không nhận diện được biển số');\nreturn msg;",
+    "outputs": 1,
+    "timeout": "",
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 460,
+    "y": 700,
+    "wires": [
+      [
+        "dbg4"
+      ]
+    ]
+  },
+  {
+    "id": "dbg4",
+    "type": "debug",
+    "z": "alpr_tab",
+    "name": "nhánh",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 680,
+    "y": 670,
+    "wires": []
+  }
+]

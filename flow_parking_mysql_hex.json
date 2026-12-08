@@ -1,0 +1,665 @@
+[
+  {
+    "id": "e4b714f01a4d1235",
+    "type": "tab",
+    "label": "ALPR",
+    "disabled": false,
+    "info": ""
+  },
+  {
+    "id": "b1392667f48e9ec4",
+    "type": "function",
+    "z": "e4b714f01a4d1235",
+    "name": "Ảnh → bytes",
+    "func": "// =====================================================================\n//  Ảnh -> bytes  (thay cho node \"Base64 + header\")\n//  Server tu host nhan: body = BYTES anh, POST /v1/plate-reader-raw\n//  Khong can token, khong can multipart, khong can header.\n//  Ho tro moi kieu dau vao: Buffer anh, base64, data-uri, JSON.\n// =====================================================================\n\n// Noi nhan anh: body tran = bytes anh\nmsg.headers = { \"Content-Type\": \"application/octet-stream\" };\n\n// ---------- lay du lieu anh tu payload (du kieu) ----------\nfunction rawFrom(p) {\n    if (p === null || p === undefined) return null;\n    if (Buffer.isBuffer(p)) return p;                      // http-in tho\n    if (typeof p === \"string\") return p.trim();             // base64 / data-uri / JSON string\n    if (typeof p === \"object\") {\n        var keys = [\"image\", \"base64\", \"payload\", \"data\", \"frame\", \"img\"];\n        for (var i = 0; i < keys.length; i++) {\n            var k = keys[i];\n            if (p[k] !== undefined && p[k] !== null) return rawFrom(p[k]);\n        }\n    }\n    return null;\n}\n\nvar raw = rawFrom(msg.payload);\n\n// chuoi JSON long {\"image\": \"...\"} -> parse roi lay tiep\nif (typeof raw === \"string\" && (raw.charAt(0) === \"{\" || raw.charAt(0) === \"[\")) {\n    try {\n        raw = rawFrom(JSON.parse(raw));\n    } catch (e) { /* khong phai JSON, de nguyen */ }\n}\n\nvar buf = null;\n\nif (Buffer.isBuffer(raw)) {\n    // --- truong hop tot nhat: da la bytes anh ---\n    var isImage = raw.length > 2 && (\n        (raw[0] === 0xFF && raw[1] === 0xD8) ||   // JPEG\n        (raw[0] === 0x89 && raw[1] === 0x50) ||   // PNG\n        (raw[0] === 0x77 && raw[1] === 0x45)      // RIFF/WebP\n    );\n    if (isImage) {\n        buf = raw;\n    } else {\n        // Buffer chua ky tu base64 -> decode\n        var s0 = raw.toString(\"utf8\");\n        if (/^[A-Za-z0-9+/=\\s]+$/.test(s0) && s0.trim().length > 100) {\n            buf = Buffer.from(\n                s0.replace(/^data:image\\/[a-zA-Z0-9.+-]+;base64,/, \"\").replace(/\\s+/g, \"\"),\n                \"base64\"\n            );\n        }\n    }\n} else if (typeof raw === \"string\") {\n    var b64 = raw.replace(/^data:image\\/[a-zA-Z0-9.+-]+;base64,/, \"\").replace(/\\s+/g, \"\");\n    if (b64.length > 100 && /^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {\n        buf = Buffer.from(b64, \"base64\");\n    }\n}\n\nif (!buf || buf.length < 100) {\n    node.error(\"Khong tim thay anh trong msg.payload. Kiem tra bang debug node ngay TRUOC node nay.\", msg);\n    msg.payload = { error: \"payload khong phai anh\", got: typeof raw };\n    return null;   // dung flow, khong gui du lieu rac len server\n}\n\nmsg.img_base64 = buf.toString(\"base64\"); // giữ ảnh trước khi HTTP request thay payload\nmsg.image_bytes = buf.length;\nmsg.payload = buf;         // <-- body gui di = bytes anh\nreturn msg;\n",
+    "outputs": 1,
+    "timeout": "",
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 570,
+    "y": 340,
+    "wires": [
+      [
+        "ad47305d8a50932f"
+      ]
+    ]
+  },
+  {
+    "id": "c4b582a630b0bc8c",
+    "type": "http request",
+    "z": "e4b714f01a4d1235",
+    "name": "Nhận diện biển số (Plate Recognizer — CẦN Token, đang TẮT)",
+    "method": "POST",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "https://api.platerecognizer.com/v1/plate-reader/",
+    "tls": "",
+    "persist": false,
+    "proxy": "",
+    "insecureHTTPParser": false,
+    "authType": "",
+    "senderr": false,
+    "headers": [],
+    "x": 830,
+    "y": 660,
+    "wires": [
+      []
+    ]
+  },
+  {
+    "id": "04331445ea21aa99",
+    "type": "function",
+    "z": "e4b714f01a4d1235",
+    "name": "Kiểm tra ALPR → MySQL",
+    "func": "// Chỉ chấp nhận kết quả ALPR có độ tin cậy đạt ngưỡng.\nconst code = Number(msg.statusCode);\nconst data = msg.payload || {};\nconst r = Array.isArray(data.results) ? data.results[0] : null;\nfunction reject(reason) {\n    msg.payload = {ket_qua: \"TU_CHOI\", bien_so: msg.plate || null, thong_bao: reason};\n    delete msg.img_base64;\n    return [null, msg];\n}\nif (code !== 200 && code !== 201) return reject(\"Lỗi ALPR HTTP \" + code);\nif (data.found === false || !r || typeof r.plate !== \"string\") return reject(\"Không nhận diện được biển số\");\nconst plate = r.plate.toUpperCase().replace(/[^A-Z0-9]/g, \"\");\nmsg.plate = plate;\nconst score = Number(r.score), dscore = r.dscore === undefined ? 1 : Number(r.dscore);\nif (!plate || plate.length > 20 || !Number.isFinite(score) || score < 0.8 || !Number.isFinite(dscore) || dscore < 0.5)\n    return reject(\"Biển số không hợp lệ hoặc điểm nhận diện thấp\");\n// Placeholder MySQL: không nối chuỗi biển số hay ảnh vào SQL.\nmsg.topic = \"CALL xu_ly_quet_xe(?, ?)\";\nmsg.payload = [plate, msg.img_base64 || null];\nreturn [msg, null];",
+    "outputs": 2,
+    "timeout": "",
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 820,
+    "y": 340,
+    "wires": [
+      [
+        "parking_mysql"
+      ],
+      [
+        "parking_debug"
+      ]
+    ]
+  },
+  {
+    "id": "ca5d60569a01fb4e",
+    "type": "debug",
+    "z": "e4b714f01a4d1235",
+    "name": "Kết quả",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 1140,
+    "y": 220,
+    "wires": []
+  },
+  {
+    "id": "6b733404e6ebba62",
+    "type": "change",
+    "z": "e4b714f01a4d1235",
+    "name": "Close",
+    "rules": [
+      {
+        "t": "set",
+        "p": "payload",
+        "pt": "msg",
+        "to": "CLOSE",
+        "tot": "str"
+      }
+    ],
+    "action": "",
+    "property": "",
+    "from": "",
+    "to": "",
+    "reg": false,
+    "x": 1230,
+    "y": 400,
+    "wires": [
+      [
+        "ca5d60569a01fb4e"
+      ]
+    ]
+  },
+  {
+    "id": "47f6bf0bc62ec98a",
+    "type": "delay",
+    "z": "e4b714f01a4d1235",
+    "name": "",
+    "pauseType": "delay",
+    "timeout": "5",
+    "timeoutUnits": "seconds",
+    "rate": "1",
+    "nbRateUnits": "1",
+    "rateUnits": "second",
+    "randomFirst": "1",
+    "randomLast": "5",
+    "randomUnits": "seconds",
+    "drop": false,
+    "allowrate": false,
+    "outputs": 1,
+    "x": 1080,
+    "y": 400,
+    "wires": [
+      []
+    ]
+  },
+  {
+    "id": "14b2c25df5a94a8c",
+    "type": "mqtt out",
+    "z": "e4b714f01a4d1235",
+    "name": "Gửi camera",
+    "topic": "cit/av01/camera",
+    "qos": "0",
+    "retain": "false",
+    "respTopic": "",
+    "contentType": "",
+    "userProps": "",
+    "correl": "",
+    "expiry": "",
+    "broker": "broker_local",
+    "x": 450,
+    "y": 160,
+    "wires": []
+  },
+  {
+    "id": "98022098502fcf47",
+    "type": "function",
+    "z": "e4b714f01a4d1235",
+    "name": "Tạo thông báo text",
+    "func": "if (msg.plate) {\n    msg.payload = \"Xe \" + msg.plate +\n        (msg.action === \"OPEN\" ? \" được phép vào\" : \" không được phép vào\");\n} else {\n    msg.payload = \"Không đọc được biển số (\" + (msg.reason || \"không rõ lý do\") + \")\";\n}\nreturn msg;",
+    "outputs": 1,
+    "timeout": "",
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 930,
+    "y": 200,
+    "wires": [
+      [
+        "ca5d60569a01fb4e"
+      ]
+    ]
+  },
+  {
+    "id": "92b6128e92b21ac0",
+    "type": "mqtt in",
+    "z": "e4b714f01a4d1235",
+    "name": "camera",
+    "topic": "cit/av01/camera",
+    "qos": "2",
+    "datatype": "auto-detect",
+    "broker": "broker_local",
+    "nl": false,
+    "rap": true,
+    "rh": 0,
+    "inputs": 0,
+    "x": 150,
+    "y": 320,
+    "wires": [
+      [
+        "06421a8b0ad558a8"
+      ]
+    ]
+  },
+  {
+    "id": "6336fe5f16ce3a1a",
+    "type": "http in",
+    "z": "e4b714f01a4d1235",
+    "name": "",
+    "url": "/plate",
+    "method": "post",
+    "upload": false,
+    "skipBodyParsing": false,
+    "swaggerDoc": "",
+    "x": 190,
+    "y": 80,
+    "wires": [
+      [
+        "14b2c25df5a94a8c",
+        "c95724baeb62478e"
+      ]
+    ]
+  },
+  {
+    "id": "c95724baeb62478e",
+    "type": "http response",
+    "z": "e4b714f01a4d1235",
+    "name": "",
+    "statusCode": "200",
+    "headers": {},
+    "x": 440,
+    "y": 40,
+    "wires": []
+  },
+  {
+    "id": "06421a8b0ad558a8",
+    "type": "delay",
+    "z": "e4b714f01a4d1235",
+    "name": "",
+    "pauseType": "rate",
+    "timeout": "8",
+    "timeoutUnits": "seconds",
+    "rate": "1",
+    "nbRateUnits": "3",
+    "rateUnits": "second",
+    "randomFirst": "1",
+    "randomLast": "5",
+    "randomUnits": "seconds",
+    "drop": true,
+    "allowrate": false,
+    "outputs": 1,
+    "x": 360,
+    "y": 340,
+    "wires": [
+      [
+        "b1392667f48e9ec4"
+      ]
+    ]
+  },
+  {
+    "id": "28e7d3ee6b676395",
+    "type": "function",
+    "z": "e4b714f01a4d1235",
+    "name": "Giả lập ALPR (test)",
+    "func": "// Giả lập phản hồi của Plate Recognizer, không tốn credit\nconst plate = String(msg.payload);\nmsg.statusCode = 200;\nmsg.payload = { results: [ { plate: plate.toLowerCase(), score: msg.score, dscore: 0.9 } ] };\nreturn msg;",
+    "outputs": 1,
+    "timeout": "",
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 510,
+    "y": 560,
+    "wires": [
+      [
+        "04331445ea21aa99"
+      ]
+    ]
+  },
+  {
+    "id": "2829146d600f1d41",
+    "type": "inject",
+    "z": "e4b714f01a4d1235",
+    "name": "Test: 51F12345",
+    "props": [
+      {
+        "p": "payload"
+      },
+      {
+        "p": "score",
+        "v": "0.95",
+        "vt": "num"
+      }
+    ],
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "payload": "51F12345",
+    "payloadType": "str",
+    "x": 170,
+    "y": 560,
+    "wires": [
+      [
+        "28e7d3ee6b676395"
+      ]
+    ]
+  },
+  {
+    "id": "a7325ccad5fbe56c",
+    "type": "inject",
+    "z": "e4b714f01a4d1235",
+    "name": "Test: 99X00000",
+    "props": [
+      {
+        "p": "payload"
+      },
+      {
+        "p": "score",
+        "v": "0.95",
+        "vt": "num"
+      }
+    ],
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "payload": "99X00000",
+    "payloadType": "str",
+    "x": 150,
+    "y": 600,
+    "wires": [
+      [
+        "28e7d3ee6b676395"
+      ]
+    ]
+  },
+  {
+    "id": "ac2408797f1ca1a9",
+    "type": "inject",
+    "z": "e4b714f01a4d1235",
+    "name": "Test: 30A99999 điểm thấp",
+    "props": [
+      {
+        "p": "payload"
+      },
+      {
+        "p": "score",
+        "v": "0.5",
+        "vt": "num"
+      }
+    ],
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "payload": "30A99999",
+    "payloadType": "str",
+    "x": 170,
+    "y": 640,
+    "wires": [
+      [
+        "28e7d3ee6b676395"
+      ]
+    ]
+  },
+  {
+    "id": "81395cf7aa7c840c",
+    "type": "change",
+    "z": "e4b714f01a4d1235",
+    "name": "Open",
+    "rules": [
+      {
+        "t": "set",
+        "p": "payload",
+        "pt": "msg",
+        "to": "OPEN",
+        "tot": "str"
+      }
+    ],
+    "action": "",
+    "property": "",
+    "from": "",
+    "to": "",
+    "reg": false,
+    "x": 730,
+    "y": 700,
+    "wires": [
+      [
+        "6b9796bb6bbf3141"
+      ]
+    ]
+  },
+  {
+    "id": "6b9796bb6bbf3141",
+    "type": "mqtt out",
+    "z": "e4b714f01a4d1235",
+    "name": "Barrier",
+    "topic": "cit/av01/barrier",
+    "qos": "1",
+    "retain": "false",
+    "respTopic": "",
+    "contentType": "",
+    "userProps": "",
+    "correl": "",
+    "expiry": "",
+    "broker": "broker_local",
+    "x": 910,
+    "y": 700,
+    "wires": []
+  },
+  {
+    "id": "ad47305d8a50932f",
+    "type": "http request",
+    "z": "e4b714f01a4d1235",
+    "name": "ALPR self-host",
+    "method": "POST",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "http://127.0.0.1:8000/v1/plate-reader-auto",
+    "tls": "",
+    "persist": false,
+    "proxy": "",
+    "insecureHTTPParser": false,
+    "authType": "",
+    "senderr": true,
+    "headers": [],
+    "x": 640,
+    "y": 200,
+    "wires": [
+      [
+        "04331445ea21aa99"
+      ]
+    ]
+  },
+  {
+    "id": "4248fa3cfbc27cb1",
+    "type": "function",
+    "z": "e4b714f01a4d1235",
+    "name": "🔍 Chẩn đoán (xem payload có phải ảnh không)",
+    "func": "// =====================================================================\n//  Ảnh -> bytes  (thay cho node \"Base64 + header\")\n//  Server tu host nhan: body = BYTES anh, POST /v1/plate-reader-raw\n//  Khong can token, khong can multipart, khong can header.\n//  Ho tro moi kieu dau vao: Buffer anh, base64, data-uri, JSON.\n// =====================================================================\n\n// Noi nhan anh: body tran = bytes anh\nmsg.headers = { \"Content-Type\": \"application/octet-stream\" };\n\n// ---------- lay du lieu anh tu payload (du kieu) ----------\nfunction rawFrom(p) {\n    if (p === null || p === undefined) return null;\n    if (Buffer.isBuffer(p)) return p;                      // http-in tho\n    if (typeof p === \"string\") return p.trim();             // base64 / data-uri / JSON string\n    if (typeof p === \"object\") {\n        var keys = [\"image\", \"base64\", \"payload\", \"data\", \"frame\", \"img\"];\n        for (var i = 0; i < keys.length; i++) {\n            var k = keys[i];\n            if (p[k] !== undefined && p[k] !== null) return rawFrom(p[k]);\n        }\n    }\n    return null;\n}\n\nvar raw = rawFrom(msg.payload);\n\n// chuoi JSON long {\"image\": \"...\"} -> parse roi lay tiep\nif (typeof raw === \"string\" && (raw.charAt(0) === \"{\" || raw.charAt(0) === \"[\")) {\n    try {\n        raw = rawFrom(JSON.parse(raw));\n    } catch (e) { /* khong phai JSON, de nguyen */ }\n}\n\nvar buf = null;\n\nif (Buffer.isBuffer(raw)) {\n    // --- truong hop tot nhat: da la bytes anh ---\n    var isImage = raw.length > 2 && (\n        (raw[0] === 0xFF && raw[1] === 0xD8) ||   // JPEG\n        (raw[0] === 0x89 && raw[1] === 0x50) ||   // PNG\n        (raw[0] === 0x77 && raw[1] === 0x45)      // RIFF/WebP\n    );\n    if (isImage) {\n        buf = raw;\n    } else {\n        // Buffer chua ky tu base64 -> decode\n        var s0 = raw.toString(\"utf8\");\n        if (/^[A-Za-z0-9+/=\\s]+$/.test(s0) && s0.trim().length > 100) {\n            buf = Buffer.from(\n                s0.replace(/^data:image\\/[a-zA-Z0-9.+-]+;base64,/, \"\").replace(/\\s+/g, \"\"),\n                \"base64\"\n            );\n        }\n    }\n} else if (typeof raw === \"string\") {\n    var b64 = raw.replace(/^data:image\\/[a-zA-Z0-9.+-]+;base64,/, \"\").replace(/\\s+/g, \"\");\n    if (b64.length > 100 && /^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {\n        buf = Buffer.from(b64, \"base64\");\n    }\n}\n\nif (!buf || buf.length < 100) {\n    node.error(\"Khong tim thay anh trong msg.payload. Kiem tra bang debug node ngay TRUOC node nay.\", msg);\n    msg.payload = { error: \"payload khong phai anh\", got: typeof raw };\n    return null;   // dung flow, khong gui du lieu rac len server\n}\n\nmsg.image_bytes = buf.length;\nmsg.payload = buf;         // <-- body gui di = bytes anh\nreturn msg;\n",
+    "outputs": 1,
+    "timeout": "",
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 460,
+    "y": 460,
+    "wires": [
+      [
+        "c7ea14688298b48d"
+      ]
+    ]
+  },
+  {
+    "id": "c7ea14688298b48d",
+    "type": "debug",
+    "z": "e4b714f01a4d1235",
+    "name": "bytes ảnh / lỗi",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": true,
+    "complete": "image_bytes",
+    "targetType": "msg",
+    "statusVal": "image_bytes",
+    "statusType": "auto",
+    "x": 780,
+    "y": 460,
+    "wires": []
+  },
+  {
+    "id": "fc481142a898c210",
+    "type": "inject",
+    "z": "e4b714f01a4d1235",
+    "name": "Test: ảnh 51A-123.45 qua luồng thật",
+    "props": [
+      {
+        "p": "payload",
+        "v": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCACWAggDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD4E+G/w38afFzxpp3w9+Hujf2t4g1bzvsdn9oig83yonmf55WVFxHG55YZxgZJAr3D/h3B+2f/ANEa/wDLi0r/AOSqP+CcH/J5/wAPP+4t/wCmq7r9wKiUmmB+H/8Aw7g/bP8A+iNf+XFpX/yVR/w7g/bP/wCiNf8AlxaV/wDJVfuBRU87A/D/AP4dwftn/wDRGv8Ay4tK/wDkqj/h3B+2f/0Rr/y4tK/+Sq/cCijnYH4f/wDDuD9s/wD6I1/5cWlf/JVH/DuD9s//AKI1/wCXFpX/AMlV+4FFHOwPw/8A+HcH7Z//AERr/wAuLSv/AJKo/wCHcH7Z/wD0Rr/y4tK/+Sq/cCijnYH4f/8ADuD9s/8A6I1/5cWlf/JVH/DuD9s//ojX/lxaV/8AJVfuBRRzsD8P/wDh3B+2f/0Rr/y4tK/+SqP+HcH7Z/8A0Rr/AMuLSv8A5Kr9wKKOdgfh/wD8O4P2z/8AojX/AJcWlf8AyVR/w7g/bP8A+iNf+XFpX/yVX7gUUc7A/D//AIdwftn/APRGv/Li0r/5Ko/4dwftn/8ARGv/AC4tK/8Akqv3Aoo52B+H/wDw7g/bP/6I1/5cWlf/ACVR/wAO4P2z/wDojX/lxaV/8lV+4FFHOwPw/wD+HcH7Z/8A0Rr/AMuLSv8A5Ko/4dwftn/9Ea/8uLSv/kqv3Aoo52B+H/8Aw7g/bP8A+iNf+XFpX/yVR/w7g/bP/wCiNf8AlxaV/wDJVfuBRRzsD8P/APh3B+2f/wBEa/8ALi0r/wCSqP8Ah3B+2f8A9Ea/8uLSv/kqv3Aoo52B+H//AA7g/bP/AOiNf+XFpX/yVR/w7g/bP/6I1/5cWlf/ACVX7gUUc7A/D/8A4dwftn/9Ea/8uLSv/kqj/h3B+2f/ANEa/wDLi0r/AOSq/cCijnYH4f8A/DuD9s//AKI1/wCXFpX/AMlUf8O4P2z/APojX/lxaV/8lV+4FFHOwPw//wCHcH7Z/wD0Rr/y4tK/+SqP+HcH7Z//AERr/wAuLSv/AJKr9wKKOdgfh/8A8O4P2z/+iNf+XFpX/wAlUf8ADuD9s/8A6I1/5cWlf/JVfuBRRzsD8P8A/h3B+2f/ANEa/wDLi0r/AOSqP+HcH7Z//RGv/Li0r/5Kr9wKKOdgfh//AMO4P2z/APojX/lxaV/8lUf8O4P2z/8AojX/AJcWlf8AyVX7gUUc7A/D/wD4dwftn/8ARGv/AC4tK/8Akqj/AIdwftn/APRGv/Li0r/5Kr9wKKOdgfh//wAO4P2z/wDojX/lxaV/8lUf8O4P2z/+iNf+XFpX/wAlV+4FFHOwPw//AOHcH7Z//RGv/Li0r/5Ko/4dwftn/wDRGv8Ay4tK/wDkqv3Aoo52B+H/APw7g/bP/wCiNf8AlxaV/wDJVH/DuD9s/wD6I1/5cWlf/JVfuBRRzsD8P/8Ah3B+2f8A9Ea/8uLSv/kqj/h3B+2f/wBEa/8ALi0r/wCSq/cCijnYH4f/APDuD9s//ojX/lxaV/8AJVH/AA7g/bP/AOiNf+XFpX/yVX7gUUc7A/D/AP4dwftn/wDRGv8Ay4tK/wDkqj/h3B+2f/0Rr/y4tK/+Sq/cCijnYH4f/wDDuD9s/wD6I1/5cWlf/JVH/DuD9s//AKI1/wCXFpX/AMlV+4FFHOwPw/8A+HcH7Z//AERr/wAuLSv/AJKo/wCHcH7Z/wD0Rr/y4tK/+Sq/cCijnYH4f/8ADuD9s/8A6I1/5cWlf/JVH/DuD9s//ojX/lxaV/8AJVfuBRRzsD8P/wDh3B+2f/0Rr/y4tK/+SqP+HcH7Z/8A0Rr/AMuLSv8A5Kr9wKKOdgfh/wD8O4P2z/8AojX/AJcWlf8AyVR/w7g/bP8A+iNf+XFpX/yVX7gUUc7A/nP+JHw38afCPxpqPw9+IWjf2T4g0nyftln9oin8rzYkmT54mZGzHIh4Y4zg4IIor3D/AIKP/wDJ5/xD/wC4T/6arSitFqgD/gnB/wAnn/Dz/uLf+mq7r9wK/D//AIJwf8nn/Dz/ALi3/pqu6/cCs57gFFFFQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQB+H/wDwUf8A+Tz/AIh/9wn/ANNVpRR/wUf/AOTz/iH/ANwn/wBNVpRW62AP+CcH/J5/w8/7i3/pqu6/cCvw/wD+CcH/ACef8PP+4t/6aruv3ArOe4BRRRUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAfh//AMFH/wDk8/4h/wDcJ/8ATVaUUf8ABR//AJPP+If/AHCf/TVaUVutgD/gnB/yef8ADz/uLf8Apqu6/cCvw/8A+CcH/J5/w8/7i3/pqu6/cCs57gFFFFQB8l/8FOPG3jPwD+zZFrvgXxdrXhzUj4jsYDeaTfy2c5jaOYsnmRMrbSQMjODgV+Tv/DT/AO0t/wBHD/Ez/wAK2/8A/jtfqR/wVl/5NXh/7GjT/wD0XPXPfsqfsI/sp/En9nfwJ468a/Cv+0dc1nSlub66/tzUofNkLsN2yO4VF4A4VQK0i0lqB+bH/DT/AO0t/wBHD/Ez/wAK2/8A/jtH/DT/AO0t/wBHD/Ez/wAK2/8A/jtfr9/w7a/Yr/6Ix/5cWrf/ACVR/wAO2v2K/wDojH/lxat/8lUc6A+If+CcHxv+NPjn9qTR/D3jb4veNvEGly6ZqEj2Oq+ILu7t2ZYSVYxySMpIPIOOK/XavFPhb+xj+zX8FvF8Hjz4Z/Df+xtdtoZYIrv+2L+42pIu1xsmndDkcZK5Hava6iTTegASAMmvjn9p3/gpZ8Jfgr9r8LfDo2/jvxfFujZLWb/iW2Ug4/fTr/rGB6xx5PBDMhr691S2kvdMu7OIqHngkiUseAWUgZ/Ovj79mX/gmd8Jfg39k8UfEsW/jzxbFtkU3MP/ABLLKTr+6gb/AFjA/wAcuegIRDQrdQPy8/aA+NHx1+M/iG08Q/GrVdUY3cAvtKsJoHtrOG1ckK9tAcLsO0jzOS23lmxmvKq+z/8AgrKAv7U1uqgADwrp4AHb97cV8YVstgP6X7f/AFEf+4P5U+mW/wDqI/8AcH8qfWABRRRQB57+0F8WbD4HfBnxX8Ub4xltE093tInPE14+I7eM+zSugPoCT2r8Lpv2pP2mJ5Xmf9oX4lBpGLEJ4qvkUEnPCiUAD2AwK+5f+CuXxgutS1Dwd+zn4aeS4uJpF1zVIIPmaSVy0NnDgdTzMxX/AGoj6V+aepadfaPqN1pGqWslre2M721xBIMPFKjFXRh2IIIP0rWC0A/b/wD4J5fHm9+On7O+my+I9Xn1DxP4VmbRNXnuZjJPcbAGgndmJZi8TKC5JLOkhJzmvpuvxh/4Jd/Gz/hWX7Q0fgjU7vytG+IUA0pwzYRb9CXtHPuWMkQ95xX7PVElZgFFFFSAUUUUAFBIAyaKrapbSXumXdnEVDzwSRKWPALKQM/nQB8hftO/8FLPhL8Fftfhb4dG38d+L4t0bJazf8S2ykHH76df9YwPWOPJ4IZkNflx+0B8aPjr8Z/ENp4h+NWq6oxu4BfaVYTQPbWcNq5IV7aA4XYdpHmcltvLNjNfqH+zL/wTO+Evwb+yeKPiWLfx54ti2yKbmH/iWWUnX91A3+sYH+OXPQEIhr42/wCCsoC/tTW6qAAPCungAdv3txWkbXsgPjCv6X7f/UR/7g/lX80Ff0v2/wDqI/8AcH8qKgD68p/ap+JviT4N/s/eM/iX4QSzbWNDs45bQXkRkhDvPHGSyggnAckc9QM5HFerV47+2B4A8XfFL9m3xx4B8CaT/aevaxZwxWVp58UPmstzE5G+VlRflVj8zDpULcD8p/CXxl/bn/bH8fR+AfC/xS8QzXV2rTzxafd/2VYWdsCA0k5tggEa5UchmJIADMQD9CXX/BIf4i63ppvvEX7SkV1rLrueGXSZ7iEv6ee9wHIz38v8K96/4Jv/ALMXi79nf4b+Irn4neGI9H8YeIdV/ex/aoLllsIY1EC+ZC7ry7zsQG7jI4r68qnKz0A/Ar4y/Cb9oL9jzxvD4c13X9V0aW4Vp9L1bRNTnjtr2NSAXikUqwZSRuVgGXIyMMpPrX7P/wDwU7+O/wAL9TtdO+Jeoy/EDwzuVJ478j+0YU7vFc43Ow64l3A4xlc7h9u/8FTPAem+Kf2U9T8UXFuhvvB+p2Oo2suPnUSzpayID/dInDEdMop7Cvxbq17y1A/o7+GfxJ8H/F3wPpPxE8B6quoaLrMPnW8oGGUgkNG69VdWBVlPQg109fmt/wAEcPHuqT2XxE+Gd1cPJYWj2etWUZPEUkm+KfH+8Eg/75PrX6U1k1Z2A/Fb9qr9qX9p69/aE8dfDnw98XPFlrp+n+J73SdK07RbhrR/LW4aOKFfswV5D0UZJYnrkmvX/BX/AAS+/aI+JOhw658Z/j1caBfXiCY6fKbjWLiLIztmZp40D+oVnA9a9i8B/sCeO9J/ba1P9pHxjq/hO98LSa/qevWFhBcXD3qyzGQ2xdGgWMFGdXOJDhkGM190VTlbYD8Zf2hv+Cbnxr+AHhq8+I3hnxVbeMND0tDPqE+nxyWt9aRD70zQlmzGvVijsVGSQFBYeI/Dj9rH9oz4U3kN14N+LviOKGEg/Yry8a8s2HcGCbdHz0yAD6EV/QFeWdrqNnPp99bx3FtcxtDNFIu5JEYYZWB6ggkEV/Njr1tZ2euajaadJ5lpBdzRwPnO6NXIU5+gFVF824H7TfsPftx6Z+1Jp934U8U6bbaL480a3Fzc21uT9m1C3yFNxAGJZdrMoeMk43KQSCQv1dX4Xf8ABOi81W0/bG+Hy6Sz5uJb6G4Vc4aA2M5fd6gAbvqoPav3RqJKzAKKKKkAooooAK/O7/gqt+1J/wAI7oMX7N3gzUdupa1El34mlif5oLI/NFa5HRpSA7Dg+WFHIkr7I/aJ+OHhz9nj4S638TvEJSU2MXk6fZl9rX184IhgXvy3LEZ2ort/DX49fC74Q+MP2m7H40ftJ/Ee6uLmx8NaFq2sXF2cqLzWGtpHghT0SLiQqOFVYkxhquK6sD5rr9Jv+CMn/IV+LP8A176L/wChXlfmzX6Tf8EZP+Qr8Wf+vfRf/QryrnsB+nlFFFYgfz++Kf2mf2kLfxPq9vb/ALQXxKiiiv7hERPFd+qqokYAACXAAHasv/hp/wDaW/6OH+Jn/hW3/wD8dr6S/YD/AGf/AIR/tAfGb4maN8XPCX9vWelRNc2kf2+6tfLla7ZS2beRCeOMEkV92f8ADtr9iv8A6Ix/5cWrf/JVauSQH5A/8NP/ALS3/Rw/xM/8K2//APjtH/DT/wC0t/0cP8TP/Ctv/wD47X6/f8O2v2K/+iMf+XFq3/yVR/w7a/Yr/wCiMf8Alxat/wDJVLnQHuHwqvLvUfhf4P1DULqa6urrQNPmnnmcvJLI1uhZ2Y8sxJJJPJJrqKqaPpOn6BpFjoWk2/kWOm20Vpaxb2by4o1Cou5iScKAMkk+tW6zAKKKKAPw/wD+Cj//ACef8Q/+4T/6arSij/go/wD8nn/EP/uE/wDpqtKK3WwB/wAE4P8Ak8/4ef8AcW/9NV3X7gV+H/8AwTg/5PP+Hn/cW/8ATVd1+4FZz3AKKKKgD4x/4Ky/8mrw/wDY0af/AOi568F+A37aPx1vfg94Q+Bn7K3wKuvE2ueGtJjttV1nUIi9rBKWY4VVdEQc8PLKuSD8hAyf0F+OnwJ8CftEeCF+H/xEXUG0pb2K/AsbjyZPNjDBfmweMO3GK0vhL8I/AXwR8EWPw++HOiR6bpNiC3XdLcSn700z9ZJG7sewAGAABSasB+bnxP8AjF/wVr+Gmmz+LfGGnXelaPbAy3D6fouj38FvH1LSGFJmRB/eYgDua5P4ef8ABW39oPw7eRJ4+8P+GvF9hkecBbmwuyP9mSImNfxiNfr+yq6lHUMrDBBGQR6V+Fn/AAUC+C2j/BD9pbXNC8M2Mdloeu28Ov6baxqFS3jnLLJGoHAQTRzBVHAXaO1VG0tGgP1s/Zr/AGtPhP8AtQaHLe+BtQltNZsUV9S0O+2peWoPG8AEiSPPAkUkcgNtJ217RX85vwj+Kfiz4LfETRfiV4LvWt9T0a5WYLuIS4i6SQSAdUdcqw9DxyAa/oX8D+LdL8feDNB8c6GxbT/EOm22qWu7r5U0ayKD7gMAfeplGwG3RRRUgfjZ/wAFZv8Ak6e3/wCxWsP/AEbcV8YV9n/8FZv+Tp7f/sVrD/0bcV8YVvHYD+l+3/1Ef+4P5U+mW/8AqI/9wfyp9YAFVNX1bTtB0m913WLuO1sNOt5Lu6nkOFihjUs7n2Cgk/SrdfG//BUj41/8K0/Z7bwJpd35Ws/EK4OmKFbDLYR4e6YexBjiI9Jj6U0ruwHyr+yTpOo/tjft4638c/ElpI+i+H7x/EZjlGRFsIi0y2J6bkCxt6H7O3rXG/8ABT74K/8ACr/2i7jxhplp5WjfEGA6xEVXCLeqQl2nuS+yU/8AXevvD/gmb8FP+FUfs4WHiTU7Tytb8fSjXbksuHW0K7bSPPp5f70ehnarH/BSj4K/8Lb/AGa9U1nTbTzdb8Cv/wAJBaFVy7W6KRdR59PJLSY7tClXze8B+KelapqGianZ61pN3Ja31hPHdW08Zw8UqMGR1PqGAI+lf0L/ALP/AMWNP+OHwb8KfFHTzGp1zT0kuokPEF2mUuIh7LKkij1AB71/O9X6X/8ABIL42YfxV8AtYu+G/wCKi0VXbv8ALHdRjP8A2xcKPSU+tOaugP0zooryf9pH9pTwL+y74M0/xz4/0nXtQsNS1RNJij0eCGWZZmillDMJZY1C7YWGQxOSOOpGW4HrFFfDX/D3/wDZp/6Ef4mf+Cyw/wDk2j/h7/8As0/9CP8AEz/wWWH/AMm0+VgfctFeVfs4ftH+B/2oPA974/8AAOla7p+n2Gqy6PJFrEEMUxmjhhlLARSyLs2zoASwOQ3HQn1WlsAV+Nn/AAVm/wCTp7f/ALFaw/8ARtxX7J1+Nn/BWb/k6e3/AOxWsP8A0bcVcNwPjCv6X7f/AFEf+4P5V/NBX9L9v/qI/wDcH8qdQB9FFFZgFFFR3NzbWVtLeXlxFBbwI0sssrhUjRRlmZjwAACSTQB8qf8ABT/xXZeHf2QvEelXEqpP4k1DTdLtQWwWdblLlgB3/d20lfiZX1x/wUT/AGsbD9on4j2vhfwPeNN4I8HmWKznHC6jeNgS3QH9zChI89gzcb8DK/Y6/YV8d/tL6vbeJNdhuvD/AMPLeXN1qzptlvgp+aGzDD52OCDJgonP3mGw6x91agfVv/BHv4X6ppHg7xt8W9StnitvENzb6TphYEebHbeY08g9VLyogI/iicdq/RKsfwf4Q8N+AfC+l+C/CGkw6Zo2jWyWllawj5Y41HAyeSTySxySSSSSSa2Kzbu7gFebfGj9o34N/s9W2lXXxd8XnQo9baZLDGn3V0Z2iCGQfuI3248xPvYznjODXpNebfGj9nL4N/tCW+lWvxe8HnXY9EaZ7ADULq18hpQgkP7iRN2fLT72cY46mkvMD4v/AGnf+CqngK48E6r4N/Z8ttV1DWdWt5LT+3ru3Nrb2Mbgq0kKN+9eUAnbuVApIbLY2n83vAnwt+JHxP1AaX8O/AuueIrguEZdOsZJ1jJ/vso2oO+WIAr9Nvj9/wAEmvhvqvhy81j4AahqGha/bRtLBpN/eG5srwgZ8oSSZkic9mLMucAgDLD8wNL17x38MvEc76HreteGNc024aCZrO6ltLmCaNirIxQhgVYEEeoNaxtbQD9Yf+Cff7CGs/AC8n+LXxZ+zf8ACZXto1pYaZBIsqaVC+PMZ5FyrTMAF+QlVXcNzbzt+4q/NX9hD/gov4r8VeL9L+Cvx81GPUZtYkWz0TxEyLHMbk8R29yFAV95wqyABtxAbdu3L+lVRK99QCiiipAKKK+Nv+Clf7Un/ClPhb/wrXwlqPleMfHEEkAeJ8SWGmnKzT8cqz8xIeP+WjA5Smld2A+Ov22PjV4l/bJ/aP0j4J/CZm1HQtI1A6Po0cT/ALq+vmO24vGI48tdpCvyBHGz8B2r728bfBjw38Af2C/HXwv8MKrw6X4H1Y3V1s2ve3b2shmnb3Z84GTtUKo4UV4V/wAEqP2X/wDhGfDk37R3jHTtuqa9E9p4bilT5rexziS5APRpSNqnr5akgkSV9bftZf8AJsPxX/7E7V//AElkqm9bID+fSv0m/wCCMn/IV+LP/Xvov/oV5X5s1+k3/BGT/kK/Fn/r30X/ANCvKuewH6eUUUViB+Jn7J37TcX7NHxN+I2pWXgbUvFuv+Jm/svRtMsztEtx9qZvnIDPjphURmY4HHUfSXiP4nf8FdfF1o3iTw38LbXwrp7qXjtLSz003Cp1AaK9lkmLY7bRz2HSvq34L/sW/Aj4E+NdR+IfgzQry41/UA6i81O5+0tah2Jk8gbQIy2cE9cDGQCwPulW5ID8ZW/4KQftv/DLxLcaD8QL+yuNS0+TZdaZr/huG1kRuuHWBYXGR7jIORX1r+zV/wAFSvh38VNVs/Bnxd0WLwPrt4yw21+twZNLuZTwFZ2w1uSeBv3L6uDgGp/wVm+CmieJPg3Z/Guy0+KPXfCF5BaXd0qgNNp1xJ5fluRy22d4iufu75Mfer8japJSQH9MXWivi/8A4JdftA6v8XPgzf8AgPxXfyXmtfD+aCzjuJWLSTadKrG23E9WQxyx5/upHnk5P2hWbVnYAooopAfh/wD8FH/+Tz/iH/3Cf/TVaUUf8FH/APk8/wCIf/cJ/wDTVaUVutgD/gnB/wAnn/Dz/uLf+mq7r9wK/D//AIJwf8nn/Dz/ALi3/pqu6/cCs57gFFFFQAUV+Sf/AAVF8SXPg39svwP4vsow9xofh3SNSiUnG54dRu5FGfqor9TfAPjrwz8TfBmkePfB2pR3+j63apd2syMD8rDlWA+66nKsp5VlIPIptWVwN+vyS/4LDeR/wvbwbt/13/CJJv8A937Zc7f13V+tjukaNJI6oiAszMcAAdSTX4Vft/fGrR/jj+0rruv+Gb1L3QtDgh0DTLqNspcRQFjJIpHBRppJipHBUqe9VDcD5zr97v2Gjdn9kn4Yfbd3mf2Iu3d/zz8x9n/jm2vw8+Ffwz8V/GL4gaL8N/Bdg11qut3S28eFJSFOrzSEdI0UM7HsFNf0NeA/B+l/D3wR4f8AAei5+weHdMttLtiwwzRwxLGpPuQuT7k05gbtFFFZgfjZ/wAFZv8Ak6e3/wCxWsP/AEbcV8YV9n/8FZv+Tp7f/sVrD/0bcV8YVvHYD+l+3/1Ef+4P5U+mW/8AqI/9wfyp9YAFfjN+2TrXj39sf9sbUPhx8JNJk19vDUcuhaRax3EUUb/ZQ73cxklZY1Bl8wBiwDKkYGSQK/Tv9rP4zx/AX4A+LPiHFOsepw2hstHU9Wv5/wB3CQO+0t5hH92Nq+Pv+CQvwbkh0vxb8f8AXIGe51SU6BpMsvLGJSst1KCeoaTylz6xOKuOiuBj2Vn/AMFndOs4NPsLeO3trWJYYYo18JqkcagBVUDoAAABS3Vt/wAFn722ls7yCOaCdGilikXwmyujDBUg9QQSMV+m1FLm8gP5yfij8K/H/wAGfGN14D+Jnh19F120jimltWmimGyRA6MskLNGwIP8LHBBBwQQNL4CfFbUfgh8YfCnxR07zGOhahHNcxIcGe1bKXEX/A4mkX6kGv0H/wCCv3wY+36B4U+O+lWmZtLkPh/V2Vcn7PIWktnPoFk81c+syCvy6rVPmQH9K+karp2vaVZa5o93HdWGo28d3azxnKywyKGRwfQqQR9a+PP+CqXgLx18Q/gR4a0fwB4L17xNfweLoLmW10fTpr2aOEWd2pkZIlZgoZlG4jGWA7ipv+CXHxs/4WX+z2vgTVLvzdZ+HtwNMYM2Xawky9qx9gBJEB6Qj1r7IrH4WB/PT/wzB+0t/wBG8fEz/wAJK/8A/jVH/DMH7S3/AEbx8TP/AAkr/wD+NV/QtRVe0YHxx/wSx8CeOPh7+z3r+i+PvBuu+GtQm8Y3d1Haaxp01lM8JsrJRIElVWKFkcBgMZVh2NfY9FFS3d3AK/Gz/grN/wAnT2//AGK1h/6NuK/ZOvxs/wCCs3/J09v/ANitYf8Ao24qobgfGFf0v2/+oj/3B/Kv5oK/pft/9RH/ALg/lTqAPooryr9qH43Sfs7/AAS8QfFiDQF1m40r7PFBZvN5SPLNMkKFmAJ2qXDEAZIGARnIz3A7H4hfEfwP8KfC1341+Ifiay0PRrIZlubp8At2RFGWkc44RQWPYGvyf/af/bZ+K37YPiIfBP4DeHNat/C1/L5KWFpEW1HW8H70+zPlwjGfLB2gDc7HAC/Nfxp/aF+J/wC0J4vXxV8V/ENxqSRSH7Pp1s/kWtnETzHbx/MseQAN5DMcAsWxX0r8Bv8AgoT8Iv2cfD39h/DX9klILiZAt9q1z4xEt/fEd5ZfsA4zyEUKgPRRk1oo21A9w/ZW/wCCVmi+HjZ+N/2k5INX1Jds0Phe2k3WcDdR9qlX/XsO8afu+OTIDiv0Jhg03Q9MS2tLaCysLCALHDBEEjhiReFVFGAoAwAB24r82P8Ah8//ANW2/wDl4/8A3DUF/wD8FlvttjcWf/DOOzz4ni3f8JhnbuBGcfYuetJqT3A+4Pg5+1V8Bfj/AKvf6D8JPHn9vX2mWwu7qL+y7218uEsFDbriFAfmIGASfavWK/J7/gjp/wAld8ef9i3H/wClSV+sNTJWdgCivxe/4Jk/HHw/8IP2gbnQvF+oxWGj+N7H+yhdTOEihvVkD25djwFb95Hns0ikkAE1+0NElZgFfhX/AMFEfD2n+Gv2xPiHaaZEkcN3cWeosi4/1txZQSyk47mR3b/gVfuH4j8R6F4R0K/8T+J9WtdM0nTIGuby8uZAkUMSjJZif89q/n7/AGmPixH8cfjv4z+KNtHIlnreok2SyDDi0iRYbfcOzeVFHkdjmqhuB5zYX13pd9b6np9w8F1aSpPBKhw0cikMrA+oIBr+kjwvqz694a0nXJECNqNjb3bKBgAyRq2P1r+e34E/CDxF8dvir4f+GXhu2leXVrtFup0XK2loCDNcOegVEyeepwByQD/Q/ZWdvp9nBYWcQjgtolhiQdFRQAB+AAp1AJqK+Af+CmP7Y3xC+DGqaN8HPhTqj6Jqmq6aNW1PV4lBnit3kkiihhJBCMTFIWcfMBs2kZNfG/wF/wCCgP7QXwo8dWGq+K/iHr/jLw3LcIuraZrV696ZLcn5zDJKS8UijJXaQuQAwI4qVBtXA/cavxJ/ao+Fn7UfxL/aV8deMtR+B/xB8RWUXiG6tNNkTwxqElpNptvO0dskbRIMxNEincjDduLA5bNftnBNFcwx3EDh45VDow7qRkGn0ovlA/MXTf2z/wDgo5o+nWukaV+xrDaWVjAltbW8Pw915Y4YkUKiKonwFCgAD0Fc58Wf2wf+CgPiz4YeK/DHjr9lz+xvDuq6Nd2eq6h/whGt2/2S0kiZZZfNlmMce1STucFRjJGK/V2vKP2sv+TYfiv/ANidq/8A6SyU012A/n0r6T/Yy+Nn7SHwauvFkv7PPwj/AOE5l1aOyXVl/sC/1P7IsZm8k4tJE8vcXk+/nOzjoa+bK/Sb/gjJ/wAhX4s/9e+i/wDoV5WktEB7x+yN+0h+2B8W/ifd+GPjz8Bf+EM8OxaNPeRah/wi2qadvu1lhVIvNupWjOVeQ7QNx25BwDX2JRXzB/wUu/5Mx8d/9ddJ/wDTlbVluwPp+ivhP/gkv8XtC8RfBO++EE1/FHrvhPUJ7qK0ZgHlsLhhIJVB5IWZpVbH3cpn7wr7soas7AfO/wDwUJ8j/hjj4k/aPufY7PH+99ut9v8A49ivwlr9cP8AgrP8bdE8OfB+y+CVjqEUuveLbyC7vLVWBaDTrd/MDuByu+dIgueoST+7X5H1pDYD9Cf+COBu/wDhZ3xCCbvsv9g23menmfaPk/Tf+tfqzXxR/wAEsvgFq/wr+Deo/ETxTYSWerfEGaC6gglXa8emwq32dmB5BkMssmO6GM/T7XqJO7AKKKKkD8P/APgo/wD8nn/EP/uE/wDpqtKKP+Cj/wDyef8AEP8A7hP/AKarSit1sAf8E4P+Tz/h5/3Fv/TVd1+4Ffh//wAE4P8Ak8/4ef8AcW/9NV3X7gVnPcAoooqAPkn9sP8A4J/6P+1R4rtfiDa/EW88Oa9Y6VHpSRyWS3VnJFHLLIpKhkdWJmYFtxGAPl65+bPC37EX/BQr9nWW5T4F/FfSJbCdzKbWx1UpFK+MbntryLyd+ABnnjHNfqTRVKTWgH5R/Ej4Pf8ABWz4raVL4X8cS6je6TdKY7iC013RbGCdD1WRbeSMyL/ssCPaub+H3/BJH9oPxFdxP488Q+GfCNgSPOP2hr+6Uf7McQEbfjKK/YCijnYHiP7NH7Ifwl/Ze0iWHwXZTX+u30Yj1DXr/a13cLkHy1wAsUWRnYvXA3FiAa9uooqb3AK/PD4jfsb/APBQrxF8QvE/iDwj+1V/ZmhanrN7eaZY/wDCc65D9ltJJ3eGLy44CibUZV2qSoxgHAr9D6KadgPyc8W/8Etv2yfH2qjXfHfxm8G+I9SESwC81bxFqt5OIlJKp5ktozbQScDOBk+tYv8Aw6A/aW/6Hj4Z/wDgzv8A/wCQq/X2inzsD8zh+w7/AMFKgAB+19gDoP8AhP8AX/8A4xX3R+zj4J+JHw5+C/hzwZ8XfF3/AAk/i3TluhqOrfb5737SXupZI/31wqyvtieNfmAxtwOAK9JopN3A/MH4p/8ABO79uL4qX9/b+KP2gdC1zQn1OW/sdO1jxXq9zDb5ZxGVie2ZEZUcr8vQEgHBqHw3/wAE9/8AgoN4N0W38N+D/wBp3TNC0m03fZ7DTfGmt2ttDuYu2yOO2CrlmZjgckk9TX6iUU+ZgJGGWNVc5YAAn1NLRRUgfnL8ev2Fv23vi5408aNbftB6ZJ4H8Q61dXlloGpeLNXNtFZtcGW3he2Fu0K7AEwq5VSoweAa8c/4dAftLf8AQ8fDP/wZ3/8A8hV+vtFUpNAflH4N/wCCYv7a/wAOrm5vPh98c/Cnhi4vEEVxLo3ibVrJ5kByFdorVSwB5wa/R34BeEPH/gL4P+GfCHxR8Uf8JH4q0y2eLU9U+2zXn2mQyuwbzp1WR8KyjLAHjHQV39FJybAKKKKQBRRRQB+eHxG/Y3/4KFeIviF4n8QeEf2qv7M0LU9ZvbzTLH/hOdch+y2kk7vDF5ccBRNqMq7VJUYwDgV5X4t/4Jbftk+PtVGu+O/jN4N8R6kIlgF5q3iLVbycRKSVTzJbRm2gk4GcDJ9a/WOiq5mB+QX/AA6A/aW/6Hj4Z/8Agzv/AP5Cr0wfsO/8FKgAB+19gDoP+E/1/wD+MV+mNFHOwPNv2cfBPxI+HPwX8OeDPi74u/4Sfxbpy3Q1HVvt8979pL3Uskf764VZX2xPGvzAY24HAFYH7YXwW8U/tBfALX/hX4Mv9KstW1Weykhm1OWSO3UQ3McrbmjR2GVQgYU846da9oopX1uB+QX/AA6A/aW/6Hj4Z/8Agzv/AP5Co/4dAftLf9Dx8M//AAZ3/wD8hV+vtFPnYH5Bf8OgP2lv+h4+Gf8A4M7/AP8AkKj/AIdAftLf9Dx8M/8AwZ3/AP8AIVfr7RRzsD4j/YI/Yh+K/wCy1468S+J/iD4g8J6ha6zpKWECaNd3MsiyCZXywlgjAXCnoSc9q+3KKKTdwPzK+In/AARxuTLLdfCn4xxMjEmOz8Q2JUr6ZuIM5/78iotA+BX/AAVg+DemR+HPAHxEt9X021URW8S6vZXscSDgLH/aMYZFA6KMAegr9OqKfM+oH5D/ABJ/Zi/4KhfHPZYfFW11HU7FHDrbXHiXS4rMOOj/AGe3mCbh2OzIq58O/wDgkJ8Z9auopviT478N+GbAkGSOyMmoXeO424SMfXzD9PX9bKKOdgeQfs6/sr/CT9mTQZdL+HmkSSajeqo1HWb5hJe3mOQGcABEB6IgC9yCck+v0UVO4Hxj/wAFA/2H9d/aW/sn4hfDa9s4vGGh2Z06SzvJPKi1CzDtIirJghJEd5MbvlYOclcDPyn8Bf8Agld8b9d8dWFz8cNLsvC/hWxuEmvol1KC6ur6NTkwxC3d1TdjBdmBUEkBjxX69UVSk0rAIiLGoRFCqowABgAelLRRUgc38TNE8SeJfhv4r8OeDdX/ALK1/VdEvrLSr/7RJB9kvJYHSGbzIwXj2SMrblBYYyASBX5z6t+wR/wUW1/S7vRNd/artNR06/he2u7O78c67NBcROMNHIjW5V1IJBBBBBr9PKKadgPyC/4dAftLf9Dx8M//AAZ3/wD8hV0ngz/gmZ+298OHu5Ph58efC/hdr8ILttF8UavZG4Cbtgk8m1Xft3NjOcbjjqa/VminzsD5o/Yw+CH7SnwaTxev7Q/xe/4Tk6ubA6Qf7fv9T+xiL7R5/wDx9xp5e/zIvuZzs5xgV6r8ffgxon7QXwo1v4TeIdWvtMsda+zs91ZBDLG0M6TIQHBBG6NQR3BOCDzXoVFK+twPyx1X/glH8ffhx4gi8VfAv426VJfWDmS0uZHudIvo88YVovNXODg5ZQRn1xW3qfhH/gsdZWL6LbeJW1C2C7BNbX2hLKwxjIlkCS598g1+mdFPmfUD8ZB/wTb/AG3PiV4juNd8e2FhbalqEvmXep6/4kiupJG6bnaBpnbj2PAr6w/Zw/4JXfDz4Z6rZ+MPjFrkXjjWLR1mg02O3MWlwyDkF1bL3GCMjdtT1Rq+66KHJsAACgKoAAGAB2oooqQCiiigD8P/APgo/wD8nn/EP/uE/wDpqtKKP+Cj/wDyef8AEP8A7hP/AKarSit1sAf8E4P+Tz/h5/3Fv/TVd1+4Ffh//wAE4P8Ak8/4ef8AcW/9NV3X7gVnPcAoooqACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKAPw//AOCj/wDyef8AEP8A7hP/AKarSij/AIKP/wDJ5/xD/wC4T/6arSit1sAf8E4P+Tz/AIef9xb/ANNV3X7gV+H/APwTg/5PP+Hn/cW/9NV3X7gVnPcAoooqACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKAPw//wCCj/8Ayef8Q/8AuE/+mq0oo/4KP/8AJ5/xD/7hP/pqtKK3WwHzVRRRTAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigD//Z",
+        "vt": "str"
+      }
+    ],
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "payload": "",
+    "payloadType": "date",
+    "x": 180,
+    "y": 420,
+    "wires": [
+      [
+        "06421a8b0ad558a8"
+      ]
+    ]
+  },
+  {
+    "id": "broker_local",
+    "type": "mqtt-broker",
+    "name": "Local Mosquitto",
+    "broker": "emqx.commadesk.vn",
+    "port": "1883",
+    "clientid": "",
+    "autoConnect": true,
+    "usetls": false,
+    "protocolVersion": "4",
+    "keepalive": "60",
+    "cleansession": true,
+    "autoUnsubscribe": true,
+    "birthTopic": "",
+    "birthQos": "0",
+    "birthPayload": "",
+    "birthMsg": {},
+    "closeTopic": "",
+    "closeQos": "0",
+    "closePayload": "",
+    "closeMsg": {},
+    "willTopic": "",
+    "willQos": "0",
+    "willPayload": "",
+    "willMsg": {},
+    "userProps": "",
+    "sessionExpiry": ""
+  },
+  {
+    "id": "parking_db_config",
+    "type": "MySQLdatabase",
+    "name": "MySQL parking - cấu hình",
+    "host": "127.0.0.1",
+    "port": "3306",
+    "db": "parking",
+    "tz": "",
+    "charset": "UTF8MB4"
+  },
+  {
+    "id": "parking_mysql",
+    "type": "mysql",
+    "z": "e4b714f01a4d1235",
+    "mydb": "parking_db_config",
+    "name": "Ghi checkin / checkout",
+    "x": 1080,
+    "y": 340,
+    "wires": [
+      [
+        "parking_result"
+      ]
+    ]
+  },
+  {
+    "id": "parking_result",
+    "type": "function",
+    "z": "e4b714f01a4d1235",
+    "name": "Kết quả MySQL",
+    "func": "// CALL thường trả về [ [dòng kết quả], thông tin thực thi ].\nconst rows = msg.payload;\nconst result = Array.isArray(rows) && Array.isArray(rows[0]) ? rows[0][0] : (Array.isArray(rows) ? rows[0] : null);\nmsg.payload = result || {ket_qua: \"LOI\", thong_bao: \"Không đọc được kết quả MySQL\"};\ndelete msg.img_base64;\nreturn msg;",
+    "outputs": 1,
+    "noerr": 0,
+    "x": 1300,
+    "y": 340,
+    "wires": [
+      [
+        "parking_debug",
+        "parking_hex"
+      ]
+    ]
+  },
+  {
+    "id": "parking_debug",
+    "type": "debug",
+    "z": "e4b714f01a4d1235",
+    "name": "Kết quả checkin / checkout",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "x": 1520,
+    "y": 340,
+    "wires": []
+  },
+  {
+    "id": "parking_catch",
+    "type": "catch",
+    "z": "e4b714f01a4d1235",
+    "name": "Lỗi MySQL",
+    "scope": [
+      "parking_mysql"
+    ],
+    "uncaught": false,
+    "x": 1090,
+    "y": 420,
+    "wires": [
+      [
+        "parking_err"
+      ]
+    ]
+  },
+  {
+    "id": "parking_err",
+    "type": "function",
+    "z": "e4b714f01a4d1235",
+    "name": "Báo lỗi DB",
+    "func": "msg.payload = {ket_qua: \"LOI_MYSQL\", bien_so: msg.plate || null, thong_bao: msg.error ? msg.error.message : \"Lỗi MySQL\"};\ndelete msg.img_base64;\nreturn msg;",
+    "outputs": 1,
+    "noerr": 0,
+    "x": 1290,
+    "y": 420,
+    "wires": [
+      [
+        "parking_debug"
+      ]
+    ]
+  },
+  {
+    "id": "parking_hex",
+    "type": "function",
+    "z": "e4b714f01a4d1235",
+    "name": "IN/OUT → chuỗi hex",
+    "func": "// Chỉ phát sau khi MySQL báo ghi thành công.\nconst result = msg.payload || {};\nlet command;\nif (result.ket_qua === \"CHECKIN\") command = \"allow\";\nelse if (result.ket_qua === \"CHECKOUT\") command = \"out\";\nelse return null;\nmsg.payload = Buffer.from(command, \"utf8\").toString(\"hex\");\nmsg.topic = \"cit/av01/parking/command\";\nreturn msg;",
+    "outputs": 1,
+    "noerr": 0,
+    "x": 1510,
+    "y": 400,
+    "wires": [
+      [
+        "parking_mqtt",
+        "parking_hex_debug"
+      ]
+    ]
+  },
+  {
+    "id": "parking_mqtt",
+    "type": "mqtt out",
+    "z": "e4b714f01a4d1235",
+    "name": "Gửi mã hex MQTT",
+    "topic": "",
+    "qos": "0",
+    "retain": "false",
+    "respTopic": "",
+    "contentType": "",
+    "userProps": "",
+    "correl": "",
+    "expiry": "",
+    "broker": "broker_local",
+    "x": 1730,
+    "y": 400,
+    "wires": []
+  },
+  {
+    "id": "parking_hex_debug",
+    "type": "debug",
+    "z": "e4b714f01a4d1235",
+    "name": "Mã hex gửi MQTT",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "x": 1730,
+    "y": 450,
+    "wires": []
+  }
+]
